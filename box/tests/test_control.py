@@ -1376,22 +1376,52 @@ def _m4ish(target_level: int = 256, io_latency_ms: float = 1.9) -> Profile:
     return dataclasses.replace(DEV, target_level=target_level, io_latency_ms=io_latency_ms)
 
 
+HIGH = 256 + 24        # 0.5 ms over target_level at DEV's 48 kHz: a high start (AUTO_RESYNC_HIGH_MS)
+NORMAL = 256 + 6       # 0.125 ms over: where a normal start sits (0.11 to 0.13 on the box)
+
+
+def _fresh_start(ctl: Controller) -> None:
+    """What `_restart_at_start` does for #t-031 at a fresh engine's start restart (the tests
+    below run over an engine already brought in, so that the only restart they see is the
+    auto-resync's own)."""
+    ctl._auto_resync_tried = False
+    ctl._auto_resync_from = ctl._clock()
+
+
+def test_a_fresh_start_opens_the_auto_resync_window(tmp_path: Path) -> None:
+    """#t-031: the start restart of a freshly started engine is the window's origin; an engine
+    K1000 found already running has none (nothing automatic on it)."""
+    async def body() -> None:
+        ctl, _ = make(tmp_path)
+        await boot(ctl)
+        assert ctl._auto_resync_from is not None and not ctl._auto_resync_tried
+        await ctl.stop()
+        ctl2, _ = make(tmp_path / "b", playing=True)
+        await boot(ctl2)
+        assert ctl2._auto_resync_from is None
+        await ctl2.stop()
+
+    (tmp_path / "b").mkdir()
+    run(body())
+
+
 def test_auto_resync_once_when_a_fresh_start_lands_high_quiet_and_the_switch_applied(
         tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """#t-031: D-023 point 2's one automatic case. A fresh start's own first reading above its
-    target_level/chunk/rate floor (13.9 ms here, 12 frames/0.25 ms over it), the usb-cpu0
-    switch's report present, and the input at the meter's own quiet floor -> one resync, exactly
-    like the operator's own command, and never a second one for the same start."""
+    """#t-031: D-023 point 2's one automatic case. A fresh start reading AUTO_RESYNC_HIGH_MS or
+    more over its floor, the usb-cpu0 switch's report present, and the input at the meter's own
+    quiet floor -> one resync, exactly like the operator's own command, and never a second one
+    for the same start."""
     async def body() -> None:
         ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True, switch_applied=lambda: True)
         ctl.profile = _m4ish()
-        cl.level = 256 + 12                                   # 14.1 ms: 0.2 ms over the floor
         await boot(ctl)
+        _fresh_start(ctl)
+        cl.level = HIGH
         await ctl.poll_once()
         await until(lambda: restarts(cl.log) == [1.0], what="the auto-resync's write")
         assert ctl._auto_resync_tried
         n = len(cl.log)
-        cl.level = 256 + 12                                   # still high, same start
+        cl.level = HIGH                                       # still high, same start
         await ctl.poll_once()
         await asyncio.sleep(0.05)
         assert cl.log[n:] == []                               # no second resync
@@ -1402,32 +1432,95 @@ def test_auto_resync_once_when_a_fresh_start_lands_high_quiet_and_the_switch_app
     assert any("auto-resync" in r.getMessage() for r in caplog.records)
 
 
+def test_auto_resync_waits_for_the_switch_that_applies_after_the_first_reading(
+        tmp_path: Path) -> None:
+    """#t-031 on a real boot: the start's first whole reading comes ~2 to 3 s after its restart,
+    the usb-cpu0 switch about 4 s after it (docs/17 §15). A reading before the switch spends
+    nothing; the first one after it resyncs."""
+    async def body() -> None:
+        applied = [False]
+        ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True,
+                       switch_applied=lambda: applied[0])
+        ctl.profile = _m4ish()
+        await boot(ctl)
+        _fresh_start(ctl)
+        cl.level = HIGH
+        await ctl.poll_once()
+        await asyncio.sleep(0.05)
+        assert restarts(cl.log) == [] and not ctl._auto_resync_tried
+        applied[0] = True
+        await ctl.poll_once()
+        await until(lambda: restarts(cl.log) == [1.0], what="the auto-resync's write")
+        await ctl.stop()
+
+    run(body())
+
+
 @pytest.mark.parametrize("why,level,quiet,switch", [
-    ("not high enough", 256, True, True),              # lands at the floor: nothing to fix
-    ("something is playing", 256 + 12, False, True),    # D-023: never while it would be heard
-    ("switch not applied", 256 + 12, True, False),      # no race to fix: a normal start
+    ("not high enough", NORMAL, True, True),           # a normal start: nothing to fix
+    ("something is playing", HIGH, False, True),       # D-023: never while it would be heard
+    ("switch not applied", HIGH, True, False),         # not yet (or off): nothing is spent
 ])
 def test_auto_resync_does_not_fire_without_every_condition(
         tmp_path: Path, why: str, level: int, quiet: bool, switch: bool) -> None:
-    """Each of the three conditions alone (#t-031's recommendation) withholds the auto-resync:
-    a start that already landed at its floor, a signal that would hear the gap, or no switch to
-    race with in the first place."""
+    """Each of the three conditions alone withholds the auto-resync, and none of them spends
+    the start's one try: the window is still open for a later reading."""
     async def body() -> None:
         ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True,
-                      switch_applied=lambda: switch)
+                       switch_applied=lambda: switch)
         ctl.profile = _m4ish()
         if not quiet:
             cl.cap_peaks = [-20.0, -20.0]
             await ctl.meter_once()
-        cl.level = level
         await boot(ctl)
+        _fresh_start(ctl)
+        cl.level = level
         await ctl.poll_once()
         await asyncio.sleep(0.05)
-        assert ctl._auto_resync_tried
         assert restarts(cl.log) == [], why
+        assert not ctl._auto_resync_tried, why
         await ctl.stop()
 
     run(body())
+
+
+def test_auto_resync_is_over_once_the_window_has_passed(tmp_path: Path) -> None:
+    """Past AUTO_RESYNC_WINDOW_S from the start restart, a high, quiet reading with the switch
+    applied writes nothing and ends the start's try: D-023's "never automatic" for a delay that
+    grows later."""
+    async def body() -> None:
+        ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True, switch_applied=lambda: True)
+        ctl.profile = _m4ish()
+        await boot(ctl)
+        _fresh_start(ctl)
+        ctl._auto_resync_from = ctl._clock() - ctl_mod.AUTO_RESYNC_WINDOW_S - 1.0
+        cl.level = HIGH
+        await ctl.poll_once()
+        await asyncio.sleep(0.05)
+        assert restarts(cl.log) == [] and ctl._auto_resync_tried
+        await ctl.stop()
+
+    run(body())
+
+
+@pytest.mark.parametrize("level,usb,high", [
+    (266, 110.0, False), (267, 110.0, False), (268, 107.0, False),   # normal starts, 16 Nov
+    (266, 134.0, True),                                              # the transit alone, 24 frames
+    (291, 133.0, True), (291, 134.0, True),                          # buffer and transit
+])
+def test_the_start_overshoot_reads_the_box_s_own_landings(
+        tmp_path: Path, level: int, usb: float, high: bool) -> None:
+    """The figures of docs/17 §15 (96 kHz / 128 / 256, io_transit_ms 1.13 at chunk 128): the
+    normal starts sit under AUTO_RESYNC_HIGH_MS, every high one over it, the transit-only one
+    included (the readout's own 0.1 ms figure shows it at its floor)."""
+    from k1000.latency import Reading
+    ctl, _ = make(tmp_path)
+    ctl.profile = dataclasses.replace(DEV, target_level=256, io_transit_ms={128: 1.13})
+    ctl.latency.usb_ref = lambda *a, **k: 1.13           # the running config read: chunk 128
+    r = Reading(level, 128, 96000.0, io_ms=2.23, usb=usb)
+    over = ctl._start_overshoot_ms(r)
+    assert over is not None
+    assert (over >= ctl_mod.AUTO_RESYNC_HIGH_MS) is high, over
 
 
 @pytest.mark.parametrize("engine", ENGINES)
