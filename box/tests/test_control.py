@@ -48,7 +48,7 @@ from k1000.control import (
 from k1000.hw.mcp23017 import EncoderEvent, SwitchEvent
 from k1000.ui import pages
 from k1000.ui.input_map import ClearClip, Toggle
-from k1000.profiles import ProfileChoice, load_profile
+from k1000.profiles import Profile, ProfileChoice, load_profile
 from k1000.state import RANGES, State, delay_samples, engine_rate
 
 BOX = Path(__file__).resolve().parents[1]
@@ -1322,9 +1322,11 @@ def test_the_journal_gives_the_delay_before_and_after_a_resync(
 
 
 def test_nothing_restarts_the_stream_by_itself(tmp_path: Path) -> None:
-    """D-023: never automatic. The restart has exactly two callers, the engine start and the
-    operator's command, and the operator's command exactly two, SETUP's action and the phone's
-    `act resync`. A delay growing far past the limit, polled for a while, writes nothing."""
+    """D-023: never automatic, except the one case #t-031 narrows it to (its own test below).
+    The restart has exactly two callers, the engine start and the operator's command, and the
+    operator's command exactly three: SETUP's action, the phone's `act resync`, and
+    `_check_auto_resync`'s own one-shot. A delay growing far past the limit, polled for a while,
+    writes nothing (nothing here is a fresh start landing high, quiet, switch applied)."""
     import ast
     src = (BOX / "k1000" / "control.py").read_text()
     tree = ast.parse(src)
@@ -1337,7 +1339,8 @@ def test_nothing_restarts_the_stream_by_itself(tmp_path: Path) -> None:
                     callers.setdefault(node.attr, set()).add(fn.name)
     assert callers["_restart_stream"] == {"_restart_at_start", "_resync"}
     assert callers["_resync"] == {"request_resync"}
-    assert callers.get("request_resync", set()) <= {"__init__"}          # SETUP's action
+    # SETUP's action (the __init__ lambda), the phone's, and #t-031's auto-resync-once-when-quiet.
+    assert callers.get("request_resync", set()) <= {"__init__", "_check_auto_resync"}
     assert src.count("RESTART_POINTER") == 2       # its definition and _restart_stream's write
     server = ast.parse((BOX / "k1000" / "web" / "server.py").read_text())
     asking = {fn.name for fn in ast.walk(server) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1361,6 +1364,67 @@ def test_nothing_restarts_the_stream_by_itself(tmp_path: Path) -> None:
         assert ctl.status.latency_over and (ctl.status.latency_grown_ms or 0) > 20
         await asyncio.sleep(0.05)
         assert restarts(cl.log) == [] and cl.streams == 0
+        await ctl.stop()
+
+    run(body())
+
+
+def _m4ish(target_level: int = 256, io_latency_ms: float = 1.9) -> Profile:
+    """DEV (chunk 256, 48 kHz) with a target_level set, like the deployed m4 profile's own
+    (chunk, target_level) pair but at DEV's rate: `io_transit_ms` stays None (DEV's own), so
+    `LatencyWatch.note` takes the first reading whole without a USB-transit burst to fake."""
+    return dataclasses.replace(DEV, target_level=target_level, io_latency_ms=io_latency_ms)
+
+
+def test_auto_resync_once_when_a_fresh_start_lands_high_quiet_and_the_switch_applied(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """#t-031: D-023 point 2's one automatic case. A fresh start's own first reading above its
+    target_level/chunk/rate floor (13.9 ms here, 12 frames/0.25 ms over it), the usb-cpu0
+    switch's report present, and the input at the meter's own quiet floor -> one resync, exactly
+    like the operator's own command, and never a second one for the same start."""
+    async def body() -> None:
+        ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True, switch_applied=lambda: True)
+        ctl.profile = _m4ish()
+        cl.level = 256 + 12                                   # 14.1 ms: 0.2 ms over the floor
+        await boot(ctl)
+        await ctl.poll_once()
+        await until(lambda: restarts(cl.log) == [1.0], what="the auto-resync's write")
+        assert ctl._auto_resync_tried
+        n = len(cl.log)
+        cl.level = 256 + 12                                   # still high, same start
+        await ctl.poll_once()
+        await asyncio.sleep(0.05)
+        assert cl.log[n:] == []                               # no second resync
+        await ctl.stop()
+
+    with caplog.at_level(logging.INFO, logger="k1000.control"):
+        run(body())
+    assert any("auto-resync" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("why,level,quiet,switch", [
+    ("not high enough", 256, True, True),              # lands at the floor: nothing to fix
+    ("something is playing", 256 + 12, False, True),    # D-023: never while it would be heard
+    ("switch not applied", 256 + 12, True, False),      # no race to fix: a normal start
+])
+def test_auto_resync_does_not_fire_without_every_condition(
+        tmp_path: Path, why: str, level: int, quiet: bool, switch: bool) -> None:
+    """Each of the three conditions alone (#t-031's recommendation) withholds the auto-resync:
+    a start that already landed at its floor, a signal that would hear the gap, or no switch to
+    race with in the first place."""
+    async def body() -> None:
+        ctl, cl = make(tmp_path, State(master_db=-6.0), playing=True,
+                      switch_applied=lambda: switch)
+        ctl.profile = _m4ish()
+        if not quiet:
+            cl.cap_peaks = [-20.0, -20.0]
+            await ctl.meter_once()
+        cl.level = level
+        await boot(ctl)
+        await ctl.poll_once()
+        await asyncio.sleep(0.05)
+        assert ctl._auto_resync_tried
+        assert restarts(cl.log) == [], why
         await ctl.stop()
 
     run(body())

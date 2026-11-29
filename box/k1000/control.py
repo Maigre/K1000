@@ -179,6 +179,19 @@ RESTART_START_WAIT_S = 2.0   # at an engine start: the engine must run within th
 # and underrun in its turn, and the start would land anywhere again (docs/17 §11).
 RESTART_AFTER_WARMUP_S = dc.GUARD_WAIT_S
 RESTART_DONE, RESTART_REFUSED, RESTART_TIMEOUT = "done", "refused", "timeout"
+# D-023 point 2's one automatic case (#t-031, Thomas 29/11): the usb-cpu0 bench switch
+# (box/cpu/k1000-usb-cpu0.service, After= k1000+camilladsp) always applies after this start
+# restart already ran, and on the box moving the USB interrupt/workqueues off core 0 while the
+# start restart's write is still settling lands the next chunk 24 to 48 frames higher (0.25 to
+# 0.5 ms at 96 kHz; K1000 docs/17 §15). Once per fresh start (`_check_auto_resync`), after the
+# switch's own report says it applied, if that start's own reading is above what its
+# target_level/chunk/rate alone would give and nothing is coming in to hear the gap, K1000 does
+# the operator's resync for them. Everywhere else D-023 still holds: never automatic
+# (test_nothing_restarts_the_stream_by_itself).
+USB_CPU0_REPORT = "/run/k1000-usb-cpu0/report"   # k1000-usb-cpu0.service's RuntimeDirectory+"report"
+# Half the smallest overshoot seen (24 frames, 0.25 ms at 96 kHz): catches it and the 48-frame one
+# without the engine's own frame-to-frame jitter (well under a tenth of that) tripping it.
+AUTO_RESYNC_HIGH_MARGIN_MS = 0.15
 # The engine's status update interval, ms (cdsp `set_update_interval`), set at every connect
 # (`Controller._set_status_interval`). Every run starts at Starting (CamillaDSP
 # engine_pipeline.rs) and its capture thread publishes its state once per interval
@@ -232,6 +245,7 @@ METER_FLOOR_DB = -100.0
 # the floor re-rendered identical frames at 10 fps: ~15 % of a core).
 METER_SHOWN_FLOOR_DB = -60.0
 METER_STEP_DB = 0.25
+AUTO_RESYNC_QUIET_DBFS = METER_SHOWN_FLOOR_DB     # nothing a listener would call "playing" (#t-031)
 UPLOAD_TIMEOUT_S = 10.0
 SYNC_RETRY_S = 2.0
 SAVE_RETRY_S = (2.0, 5.0, 10.0)   # backoff after a failed state/config write (SD card trouble)
@@ -421,6 +435,25 @@ def _mark_on_disk(path: Path) -> float | None:
         return restart_mark(float(m.group(1))) if m else None
     except ValueError:
         return None
+
+
+def usb_cpu0_applied(path: str | Path = USB_CPU0_REPORT) -> bool:
+    """Has the usb-cpu0 bench switch (box/cpu/k1000-usb-cpu0.service) applied? Its own report
+    file exists only between its apply and its undo/stop (box/tools/k1000-cpu.py); off, or not
+    installed at all, reads the same: no file. Injectable (`Controller.__init__`'s
+    `switch_applied`), like `card_present`."""
+    return Path(path).exists()
+
+
+def _expected_start_ms(target_level: int | None, chunksize: int, samplerate: float,
+                       io_ms: float | None) -> float | None:
+    """What a start restart should read with nothing holding it up (D-023 point 1): the engine's
+    buffer at its own target_level, no USB transit beyond the profile's reference (`Reading.ms`
+    with `usb_ms` 0.0). None when target_level is not known (the `dev` profile: no floor to
+    compare a start against, so `_check_auto_resync` never fires on it)."""
+    if target_level is None:
+        return None
+    return round((target_level + chunksize) / samplerate * 1000.0 + (io_ms or 0.0), 1)
 
 
 def marker_db(guards: Iterable[int] = ()) -> float:
@@ -975,6 +1008,7 @@ class Controller:
         transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         profile_loader: Callable[[str], Profile] | None = None,
         device_probe: Callable[[str], bool | None] | None = card_present,
+        switch_applied: Callable[[], bool] = usb_cpu0_applied,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         poll_s: float = POLL_S,
@@ -1002,6 +1036,8 @@ class Controller:
         self._transform = transform
         self._profile_loader = profile_loader or (lambda name: load_profile(name, self.settings))
         self._device_probe = device_probe
+        self._switch_applied = switch_applied
+        self._auto_resync_tried = False   # one try per fresh start (#t-031, reset in `_restart_at_start`)
         self._sleep = sleep
         self._clock = clock
         self.poll_s = poll_s
@@ -3274,6 +3310,7 @@ class Controller:
         whole). At the engine's default interval it read Running only about 1.0 s after the
         write, the restart timed out at RESTART_RUN_S, and the ramp began 1.41 s after the
         sync's "freshly started" line instead of about 0.17 s without the restart."""
+        self._auto_resync_tried = False     # this start's own one try (#t-031), still to come
         self.latency.new_stream()           # a new engine, a new stream: whatever comes next
         t0 = self._clock()
         try:
@@ -4043,6 +4080,30 @@ class Controller:
             self._changed()
         self._note_resync()
         self._say_restart_after()
+        self._check_auto_resync(r)
+
+    def _check_auto_resync(self, r: Any) -> None:
+        """D-023 point 2's one automatic case (#t-031): once per fresh start (`_auto_resync_tried`,
+        cleared by `_restart_at_start`), the start's own first whole reading against what its
+        target_level/chunk/rate alone give (`_expected_start_ms`) — above it by more than
+        AUTO_RESYNC_HIGH_MARGIN_MS, the usb-cpu0 switch applied, and nothing coming in to hear
+        the gap (`AUTO_RESYNC_QUIET_DBFS`) — resyncs once, as the operator's own command does.
+        Never mid-growth (D-023 stays "never automatic" there): `r` here is the reading `note()`
+        already returned to `_note_latency`, not re-read, so this only ever sees the SAME base
+        `grown_ms` 0.0 marks; a later poll's growth is not this task's to act on."""
+        if self._auto_resync_tried or r is None or self.latency.settling or r.grown_ms != 0.0:
+            return
+        self._auto_resync_tried = True      # this start's one try, whatever it finds below
+        expected = _expected_start_ms(self.profile.target_level, r.chunksize, r.samplerate, r.io_ms)
+        if expected is None or r.ms - expected < AUTO_RESYNC_HIGH_MARGIN_MS:
+            return
+        if not self._switch_applied():
+            return
+        if any(v > AUTO_RESYNC_QUIET_DBFS for v in self.status.in_peak_db):
+            return
+        log.info("auto-resync (#t-031): start landed %.2f ms (expected %.2f, switch applied, "
+                 "nothing coming in): resyncing once", r.ms, expected)
+        self.request_resync("auto-quiet")
 
     def _note_resync(self) -> None:
         """Status.resync from the resync running and the readout settling (D-023). "reading"
